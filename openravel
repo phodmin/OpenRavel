@@ -1,0 +1,591 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKERS="backend,frontend,tester,reviewer"
+SESSION=""
+RUN_ID="$(date +%s)"
+ATTACH=1
+DEFAULT_PROMPT="Ask the user for the mission, then delegate across the visible worker panes."
+PROMPT="$DEFAULT_PROMPT"
+POSITIONAL_PROMPT=()
+AUTH_TOKEN=""
+AUTH_TOKEN_FILE=""
+DANGEROUS_BYPASS=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    start)
+      shift
+      ;;
+    --workers)
+      WORKERS="${2:-}"
+      shift 2
+      ;;
+    --workers=*)
+      WORKERS="${1#--workers=}"
+      shift
+      ;;
+    --session)
+      SESSION="${2:-}"
+      shift 2
+      ;;
+    --session=*)
+      SESSION="${1#--session=}"
+      shift
+      ;;
+    --run-id)
+      RUN_ID="${2:-}"
+      shift 2
+      ;;
+    --run-id=*)
+      RUN_ID="${1#--run-id=}"
+      shift
+      ;;
+    --prompt)
+      PROMPT="${2:-}"
+      shift 2
+      ;;
+    --prompt=*)
+      PROMPT="${1#--prompt=}"
+      shift
+      ;;
+    --auth-token)
+      AUTH_TOKEN="${2:-}"
+      shift 2
+      ;;
+    --auth-token=*)
+      AUTH_TOKEN="${1#--auth-token=}"
+      shift
+      ;;
+    --auth-token-file)
+      AUTH_TOKEN_FILE="${2:-}"
+      shift 2
+      ;;
+    --auth-token-file=*)
+      AUTH_TOKEN_FILE="${1#--auth-token-file=}"
+      shift
+      ;;
+    --no-attach)
+      ATTACH=0
+      shift
+      ;;
+    --dangerously-bypass-approvals-and-sandbox)
+      DANGEROUS_BYPASS=1
+      shift
+      ;;
+    -h|--help)
+      cat <<'EOF'
+OpenRavel rapid visual conductor
+
+Usage:
+  ./openravel start "Build auth + dashboard"
+  ./openravel start [--workers backend,frontend,tester,reviewer] [--no-attach] "Mission text"
+
+Options:
+  --workers LIST   Comma-separated worker panes to launch.
+  --session NAME   tmux session name. Defaults to openravel-<run_id>.
+  --run-id ID      Run id. Defaults to Unix timestamp.
+  --prompt TEXT    Initial conductor prompt.
+  --auth-token T   Dashboard/spawn auth token. Defaults to a generated token.
+  --auth-token-file PATH
+                   Read dashboard/spawn auth token from PATH.
+  --no-attach      Create tmux session and print commands without attaching.
+  --dangerously-bypass-approvals-and-sandbox
+                   Pass Codex's approval, sandbox, and hook-trust bypass flags to every agent.
+EOF
+      exit 0
+      ;;
+    *)
+      POSITIONAL_PROMPT+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ "${#POSITIONAL_PROMPT[@]}" -gt 0 ]; then
+  PROMPT="${POSITIONAL_PROMPT[*]}"
+fi
+
+case "$(printf '%s' "$PROMPT" | tr '[:upper:]' '[:lower:]')" in
+  *auth*|*security*|*permission*|*login*)
+    WORKERS="$WORKERS,security"
+    ;;
+esac
+case "$(printf '%s' "$PROMPT" | tr '[:upper:]' '[:lower:]')" in
+  *database*|*postgres*|*schema*|*migration*|*data*)
+    WORKERS="$WORKERS,data"
+    ;;
+esac
+case "$(printf '%s' "$PROMPT" | tr '[:upper:]' '[:lower:]')" in
+  *docs*|*readme*|*documentation*)
+    WORKERS="$WORKERS,docs"
+    ;;
+esac
+
+if ! command -v tmux >/dev/null 2>&1; then
+  echo "tmux is required" >&2
+  exit 1
+fi
+
+CODEX="${CODEX:-$(command -v codex || true)}"
+if [ -z "$CODEX" ]; then
+  echo "codex CLI not found on PATH" >&2
+  exit 1
+fi
+CODEX_YOLO_FLAGS=""
+if [ "$DANGEROUS_BYPASS" -eq 1 ]; then
+  CODEX_YOLO_FLAGS='--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust'
+fi
+
+ROOT="$(pwd)"
+SESSION="${SESSION:-openravel-$RUN_ID}"
+
+validate_id() {
+  local name="$1"
+  local value="$2"
+  case "$value" in
+    ""|"."|".."|*/*|*\\*)
+      echo "$name must be non-empty and cannot contain path separators" >&2
+      exit 1
+      ;;
+  esac
+  case "$value" in
+    *[!A-Za-z0-9_.-]*)
+      echo "$name can only contain letters, numbers, dot, underscore, or dash" >&2
+      exit 1
+      ;;
+  esac
+}
+
+validate_role() {
+  local role="$1"
+  case "$role" in
+    ""|*[!a-z0-9-]*)
+      echo "role can only contain lowercase letters, numbers, or dash" >&2
+      exit 1
+      ;;
+  esac
+}
+
+shell_quote() {
+  printf '%q' "$1"
+}
+
+toml_escape_key() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+ensure_project_trusted() {
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  local config_path="$codex_home/config.toml"
+  local escaped_root
+  escaped_root="$(toml_escape_key "$ROOT")"
+  mkdir -p "$codex_home"
+  touch "$config_path"
+  if ! grep -Fqx "[projects.\"$escaped_root\"]" "$config_path"; then
+    {
+      printf '\n[projects."%s"]\n' "$escaped_root"
+      printf 'trust_level = "trusted"\n'
+    } >> "$config_path"
+  fi
+}
+
+read_auth_token_file() {
+  if [ -z "$AUTH_TOKEN_FILE" ]; then
+    return
+  fi
+  if [ ! -r "$AUTH_TOKEN_FILE" ]; then
+    echo "auth token file is not readable: $AUTH_TOKEN_FILE" >&2
+    exit 1
+  fi
+  AUTH_TOKEN="$(sed -n '1p' "$AUTH_TOKEN_FILE")"
+}
+
+generate_auth_token() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+    return
+  fi
+  if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
+    printf '\n'
+    return
+  fi
+  echo "secure random generator unavailable for OpenRavel auth token" >&2
+  return 1
+}
+
+validate_id "run id" "$RUN_ID"
+validate_id "session" "$SESSION"
+ensure_project_trusted
+
+RUN_DIR="$ROOT/.codex/ravel/runs/$RUN_ID"
+AGENTS_DIR="$ROOT/.codex/agents"
+mkdir -p "$RUN_DIR" "$AGENTS_DIR" "$ROOT/.codex"
+chmod 700 "$RUN_DIR" "$AGENTS_DIR" 2>/dev/null || true
+
+read_auth_token_file
+if [ -z "$AUTH_TOKEN" ]; then
+  AUTH_TOKEN="$(generate_auth_token)"
+fi
+case "$AUTH_TOKEN" in
+  ""|*$'\n'*|*$'\r'*)
+    echo "auth token must be a non-empty single line" >&2
+    exit 1
+    ;;
+esac
+AUTH_TOKEN_PATH="$RUN_DIR/auth.token"
+printf '%s\n' "$AUTH_TOKEN" > "$AUTH_TOKEN_PATH"
+chmod 600 "$AUTH_TOKEN_PATH" 2>/dev/null || true
+
+cat > "$RUN_DIR/require-auth.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+AUTH_RUN_DIR=$(shell_quote "$RUN_DIR")
+EXPECTED="\$(sed -n '1p' "\$AUTH_RUN_DIR/auth.token")"
+PROVIDED="\${OPENRAVEL_AUTH_TOKEN:-\${CODEX_RAVEL_AUTH_TOKEN:-}}"
+PROVIDED_FILE="\${OPENRAVEL_AUTH_TOKEN_FILE:-\${CODEX_RAVEL_AUTH_TOKEN_FILE:-}}"
+if [ -z "\$PROVIDED" ] && [ -n "\$PROVIDED_FILE" ] && [ -r "\$PROVIDED_FILE" ]; then
+  PROVIDED="\$(sed -n '1p' "\$PROVIDED_FILE")"
+fi
+if [ -z "\$PROVIDED" ] && [ -t 0 ]; then
+  printf 'OpenRavel auth token: ' >&2
+  IFS= read -rs PROVIDED
+  printf '\n' >&2
+fi
+if [ "\$PROVIDED" != "\$EXPECTED" ]; then
+  echo "OpenRavel auth failed" >&2
+  exit 13
+fi
+EOF
+chmod 700 "$RUN_DIR/require-auth.sh"
+
+role_list() {
+  echo "$WORKERS" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | tr '[:upper:]_' '[:lower:]-' | awk 'NF && !seen[$0]++'
+}
+
+for role in $(role_list); do
+  validate_role "$role"
+done
+
+role_description() {
+  case "$1" in
+    security)
+      echo "OpenRavel auth and security worker"
+      ;;
+    data)
+      echo "OpenRavel data and persistence worker"
+      ;;
+    docs)
+      echo "OpenRavel documentation worker"
+      ;;
+    *)
+      echo "OpenRavel $1 worker"
+      ;;
+  esac
+}
+
+role_instructions() {
+  case "$1" in
+    security)
+      cat <<'EOF'
+You own the auth/security lane.
+Identify authentication, authorization, secret-handling, session, and permission risks.
+Keep implementation advice scoped and concrete, and call out security blockers early.
+EOF
+      ;;
+    tester)
+      cat <<'EOF'
+You own verification.
+Prioritize focused checks for the mission, especially auth flows, dashboard behavior, and regressions in changed wrappers.
+Report what was verified and what still needs coverage.
+EOF
+      ;;
+    reviewer)
+      cat <<'EOF'
+You own review.
+Look for correctness, security, integration, and change-size risks before the conductor finalizes work.
+EOF
+      ;;
+    frontend)
+      cat <<'EOF'
+You own the user-facing dashboard lane.
+Make the dashboard useful for scanning current mission, active workers, state, commands, and recent events.
+EOF
+      ;;
+    backend)
+      cat <<'EOF'
+You own backend implementation.
+Keep changes small, preserve existing entrypoints, and surface integration risks to the conductor.
+EOF
+      ;;
+    data)
+      cat <<'EOF'
+You own data and persistence.
+Focus on schema, migration, storage, and data-flow risks needed by the mission.
+EOF
+      ;;
+    docs)
+      cat <<'EOF'
+You own documentation.
+Capture only the implementation-facing notes that help the conductor and workers finish the mission.
+EOF
+      ;;
+    *)
+      cat <<EOF
+You are the OpenRavel $1 worker.
+Stay scoped to the $1 lane, make useful progress, and report concise status.
+EOF
+      ;;
+  esac
+}
+
+cat > "$ROOT/.codex/config.toml" <<EOF
+[ravel]
+mode = "conductor-first"
+layout = "tmux"
+workspace_mode = "worktree"
+EOF
+
+printf '%s\n' "$PROMPT" > "$RUN_DIR/mission.txt"
+printf 'role\tstatus\twindow\tagent_config\n' > "$RUN_DIR/workers.tsv"
+printf '[\n' > "$RUN_DIR/workers.json"
+first=1
+for role in $(role_list); do
+  role_desc="$(role_description "$role")"
+  role_dev_instructions="$(role_instructions "$role")"
+  cat > "$AGENTS_DIR/$role.toml" <<EOF
+name = "$role"
+description = "$role_desc"
+  developer_instructions = """
+$role_dev_instructions
+Coordinate through the conductor and keep status updates short.
+"""
+EOF
+  chmod 600 "$AGENTS_DIR/$role.toml" 2>/dev/null || true
+  cat >> "$ROOT/.codex/config.toml" <<EOF
+
+[agents.$role]
+description = "$role_desc"
+config_file = "./agents/$role.toml"
+EOF
+  printf '%s\tready\t%s\t.codex/agents/%s.toml\n' "$role" "$role" "$role" >> "$RUN_DIR/workers.tsv"
+  if [ "$first" -eq 0 ]; then printf ',\n' >> "$RUN_DIR/workers.json"; fi
+  first=0
+  printf '  {"role":"%s","status":"ready","window":"%s","agent_config":".codex/agents/%s.toml"}' "$role" "$role" "$role" >> "$RUN_DIR/workers.json"
+done
+printf '\n]\n' >> "$RUN_DIR/workers.json"
+
+cat > "$RUN_DIR/state.json" <<EOF
+{
+  "run_id": "$RUN_ID",
+  "session": "$SESSION",
+  "layout": "tmux",
+  "cwd": "$ROOT",
+  "run_dir": "$RUN_DIR",
+  "auth": {"configured": true},
+  "attach_command": "tmux attach -t $SESSION",
+  "spawn_worker_command": "$RUN_DIR/spawn-worker.sh <role>"
+}
+EOF
+cat > "$RUN_DIR/tasks.json" <<'EOF'
+{
+  "tasks": [],
+  "note": "Quick shared task ledger for this OpenRavel run."
+}
+EOF
+: > "$RUN_DIR/events.log"
+: > "$RUN_DIR/events.jsonl"
+chmod 600 \
+  "$ROOT/.codex/config.toml" \
+  "$RUN_DIR/mission.txt" \
+  "$RUN_DIR/workers.tsv" \
+  "$RUN_DIR/workers.json" \
+  "$RUN_DIR/state.json" \
+  "$RUN_DIR/tasks.json" \
+  "$RUN_DIR/events.log" \
+  "$RUN_DIR/events.jsonl" 2>/dev/null || true
+
+cat > "$RUN_DIR/dashboard.sh" <<'EOF'
+#!/usr/bin/env bash
+set -u
+source "$CODEX_RAVEL_RUN_DIR/require-auth.sh"
+
+worker_count() {
+  awk 'NR > 1 { count++ } END { print count + 0 }' "$CODEX_RAVEL_RUN_DIR/workers.tsv" 2>/dev/null
+}
+
+security_status() {
+  awk -F '\t' 'NR > 1 && $1 == "security" { found=1 } END { print found ? "enabled" : "not active" }' "$CODEX_RAVEL_RUN_DIR/workers.tsv" 2>/dev/null
+}
+
+window_state() {
+  tmux list-windows -t "$CODEX_RAVEL_SESSION" -F '#{window_name}	#{window_active}	#{pane_current_command}' 2>/dev/null |
+    awk -F '\t' -v window="$1" '
+      $1 == window {
+        state = "running"
+        if ($2 == "1") {
+          state = "active"
+        }
+        printf "%s (%s)", state, $3
+        found=1
+      }
+      END {
+        if (!found) {
+          printf "missing"
+        }
+      }'
+}
+
+while true; do
+  clear
+  printf '\033[1;36m'
+  printf '╔════════════════════════════════════════════════════════════════════╗\n'
+  printf '║               OpenRavel Team - talk in conductor only             ║\n'
+  printf '╚════════════════════════════════════════════════════════════════════╝\n'
+  printf '\033[0m'
+  printf 'session: %s\nrun:     %s\nworkers: %s\nsecurity: %s\nauth:    protected\nupdated: %s UTC\n\n' \
+    "$CODEX_RAVEL_SESSION" \
+    "$CODEX_RAVEL_RUN_DIR" \
+    "$(worker_count)" \
+    "$(security_status)" \
+    "$(date -u +%H:%M:%S)"
+  if [ -s "$CODEX_RAVEL_RUN_DIR/mission.txt" ]; then
+    printf '\033[1mMission\033[0m\n'
+    fold -s -w 68 "$CODEX_RAVEL_RUN_DIR/mission.txt" | sed 's/^/  /'
+    printf '\n'
+  fi
+  printf '\033[1m%-16s %-10s %-18s %-18s %s\033[0m\n' ROLE STATUS WINDOW TMUX CONFIG
+  tail -n +2 "$CODEX_RAVEL_RUN_DIR/workers.tsv" | while IFS=$'\t' read -r role status window config; do
+    printf '  \033[32m%-14s\033[0m %-10s %-18s %-18s %s\n' "$role" "$status" "$window" "$(window_state "$window")" "$config"
+  done
+  printf '\n\033[1mLive commands\033[0m\n'
+  printf '  spawn worker: %s/spawn-worker.sh security\n' "$CODEX_RAVEL_RUN_DIR"
+  printf '  conductor:    tmux select-window -t %s:conductor\n' "$CODEX_RAVEL_SESSION"
+  printf '  logs:         tail -f %s/events.log\n' "$CODEX_RAVEL_RUN_DIR"
+  printf '\n\033[1mRecent events\033[0m\n'
+  tail -n 12 "$CODEX_RAVEL_RUN_DIR/events.log" 2>/dev/null || true
+  sleep 2
+done
+EOF
+chmod 700 "$RUN_DIR/dashboard.sh"
+
+cat > "$RUN_DIR/spawn-worker.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+ROLE="\${1:-}"
+if [ -z "\$ROLE" ]; then
+  echo "usage: \$0 <role>" >&2
+  exit 2
+fi
+ROLE="\$(echo "\$ROLE" | tr '[:upper:]_' '[:lower:]-')"
+AGENTS_DIR=$(shell_quote "$AGENTS_DIR")
+RUN_DIR=$(shell_quote "$RUN_DIR")
+SESSION=$(shell_quote "$SESSION")
+ROOT=$(shell_quote "$ROOT")
+CODEX=$(shell_quote "$CODEX")
+CODEX_YOLO_FLAGS=$(shell_quote "$CODEX_YOLO_FLAGS")
+
+q() {
+  printf '%q' "\$1"
+}
+
+case "\$ROLE" in
+  ""|*[!a-z0-9-]*)
+    echo "role can only contain lowercase letters, numbers, or dash" >&2
+    exit 1
+    ;;
+esac
+source "\$RUN_DIR/require-auth.sh"
+
+case "\$ROLE" in
+  security)
+    ROLE_INSTRUCTIONS="You own the auth/security lane. Identify authentication, authorization, secret-handling, session, and permission risks. Keep implementation advice scoped and concrete, and call out security blockers early."
+    ;;
+  data)
+    ROLE_INSTRUCTIONS="You own data and persistence. Focus on schema, migration, storage, and data-flow risks needed by the mission."
+    ;;
+  docs)
+    ROLE_INSTRUCTIONS="You own documentation. Capture only implementation-facing notes that help the conductor and workers finish the mission."
+    ;;
+  *)
+    ROLE_INSTRUCTIONS="You are the OpenRavel \$ROLE worker. Stay scoped and report concise status."
+    ;;
+esac
+mkdir -p "\$AGENTS_DIR"
+cat > "\$AGENTS_DIR/\$ROLE.toml" <<ROLEEOF
+name = "\$ROLE"
+description = "OpenRavel dynamic \$ROLE worker"
+developer_instructions = """
+\$ROLE_INSTRUCTIONS
+"""
+ROLEEOF
+chmod 600 "\$AGENTS_DIR/\$ROLE.toml" 2>/dev/null || true
+if ! awk -F '\t' -v role="\$ROLE" 'NR > 1 && \$1 == role { found=1 } END { exit found ? 0 : 1 }' "\$RUN_DIR/workers.tsv"; then
+  printf '%s\tready\t%s\t.codex/agents/%s.toml\n' "\$ROLE" "\$ROLE" "\$ROLE" >> "\$RUN_DIR/workers.tsv"
+  WORKERS_JSON_TMP="\$RUN_DIR/workers.json.tmp"
+  awk -v role="\$ROLE" '
+    BEGIN {
+      entry = sprintf("  {\"role\":\"%s\",\"status\":\"ready\",\"window\":\"%s\",\"agent_config\":\".codex/agents/%s.toml\"}", role, role, role)
+    }
+    \$0 == "]" {
+      if (seen_entry) {
+        print ","
+      }
+      print entry
+      print
+      next
+    }
+    {
+      if (\$0 ~ /"role":/) {
+        seen_entry = 1
+      }
+      print
+    }
+  ' "\$RUN_DIR/workers.json" > "\$WORKERS_JSON_TMP"
+  mv "\$WORKERS_JSON_TMP" "\$RUN_DIR/workers.json"
+fi
+printf '%s [system] spawned dynamic worker %s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$ROLE" >> "\$RUN_DIR/events.log"
+WORKER_PROMPT="You are the OpenRavel \$ROLE worker. \$ROLE_INSTRUCTIONS Wait for conductor direction, execute your slice, and keep status concise."
+WORKER_COMMAND="CODEX_RAVEL_ROLE=\$(q "\$ROLE") CODEX_RAVEL_RUN_DIR=\$(q "\$RUN_DIR") CODEX_RAVEL_SESSION=\$(q "\$SESSION") \$(q "\$CODEX") \$CODEX_YOLO_FLAGS \$(q "\$WORKER_PROMPT")"
+tmux new-window -t "\$SESSION" -n "\$ROLE" -c "\$ROOT" "\$WORKER_COMMAND"
+tmux select-window -t "\$SESSION:conductor"
+EOF
+chmod 700 "$RUN_DIR/spawn-worker.sh"
+
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+  tmux kill-session -t "$SESSION"
+fi
+
+printf '%s [system] OpenRavel run starting\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$RUN_DIR/events.log"
+
+roles="$(role_list | paste -sd, -)"
+conductor_prompt="You are the ONE OpenRavel orchestrator. The user talks only to you in this conductor pane. Visible worker agents have already been spawned in tmux windows: $roles. Mission: $PROMPT. Coordinate the team, synthesize progress, tell the user what each worker is doing, and use $RUN_DIR/spawn-worker.sh <role> if the mission needs another visible agent."
+conductor_command="CODEX_RAVEL_ROLE=conductor CODEX_RAVEL_RUN_ID=$(shell_quote "$RUN_ID") CODEX_RAVEL_RUN_DIR=$(shell_quote "$RUN_DIR") CODEX_RAVEL_SESSION=$(shell_quote "$SESSION") $(shell_quote "$CODEX") $CODEX_YOLO_FLAGS $(shell_quote "$conductor_prompt")"
+tmux new-session -d -s "$SESSION" -n conductor -c "$ROOT" \
+  "$conductor_command"
+tmux set-option -t "$SESSION" remain-on-exit on >/dev/null
+
+for role in $(role_list); do
+  role_prompt="You are the visible OpenRavel $role worker agent. Mission: $PROMPT. $(role_instructions "$role") Start immediately on the $role slice without asking the user questions. Keep work scoped, make useful progress, and report concise status. The user talks to the conductor, not directly to you."
+  role_command="CODEX_RAVEL_ROLE=$(shell_quote "$role") CODEX_RAVEL_RUN_ID=$(shell_quote "$RUN_ID") CODEX_RAVEL_RUN_DIR=$(shell_quote "$RUN_DIR") CODEX_RAVEL_SESSION=$(shell_quote "$SESSION") $(shell_quote "$CODEX") $CODEX_YOLO_FLAGS $(shell_quote "$role_prompt")"
+  tmux new-window -t "$SESSION" -n "$role" -c "$ROOT" \
+    "$role_command"
+done
+
+dashboard_command="OPENRAVEL_AUTH_TOKEN_FILE=$(shell_quote "$AUTH_TOKEN_PATH") CODEX_RAVEL_RUN_DIR=$(shell_quote "$RUN_DIR") CODEX_RAVEL_SESSION=$(shell_quote "$SESSION") bash $(shell_quote "$RUN_DIR/dashboard.sh")"
+tmux new-window -t "$SESSION" -n dashboard -c "$ROOT" \
+  "$dashboard_command"
+tmux select-window -t "$SESSION:conductor"
+
+printf '%s [system] OpenRavel tmux session ready: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SESSION" >> "$RUN_DIR/events.log"
+
+echo "OpenRavel ready."
+echo "Run: $RUN_DIR"
+echo "Attach: tmux attach -t $SESSION"
+echo "Auth token file: $AUTH_TOKEN_PATH"
+echo "Spawn: OPENRAVEL_AUTH_TOKEN_FILE=$(shell_quote "$AUTH_TOKEN_PATH") $(shell_quote "$RUN_DIR/spawn-worker.sh") security"
+
+if [ "$ATTACH" -eq 1 ]; then
+  tmux attach -t "$SESSION"
+fi

@@ -815,7 +815,7 @@ impl AccountRequestProcessor {
         Ok(response)
     }
 
-    async fn get_account_response(
+    pub(super) async fn get_account_response(
         &self,
         params: GetAccountParams,
     ) -> Result<GetAccountResponse, JSONRPCErrorError> {

@@ -1,0 +1,5 @@
+name = "docs"
+description = "OpenRavel dynamic docs worker"
+developer_instructions = """
+You own documentation. Capture only implementation-facing notes that help the conductor and workers finish the mission.
+"""

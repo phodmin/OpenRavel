@@ -1,0 +1,13 @@
+{
+  "name": "openravel",
+  "version": "0.0.1",
+  "bin": {
+    "openravel": "bin/openravel.js",
+    "ravel": "bin/openravel.js"
+  },
+  "files": [
+    "bin",
+    "binaries",
+    "README.md"
+  ]
+}

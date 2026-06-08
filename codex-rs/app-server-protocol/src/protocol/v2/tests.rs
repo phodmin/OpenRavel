@@ -271,6 +271,28 @@ fn thread_list_params_accepts_state_db_only_flag() {
 }
 
 #[test]
+fn dashboard_read_params_apply_refresh_default() {
+    let params = serde_json::from_value::<DashboardReadParams>(json!({
+        "threadLimit": 8,
+    }))
+    .expect("dashboard read params should deserialize");
+
+    assert_eq!(
+        params,
+        DashboardReadParams {
+            refresh_token: false,
+            thread_limit: Some(8),
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&params).expect("serialize params"),
+        json!({
+            "threadLimit": 8,
+        })
+    );
+}
+
+#[test]
 fn collab_agent_state_maps_interrupted_status() {
     assert_eq!(
         CollabAgentState::from(CoreAgentStatus::Interrupted),

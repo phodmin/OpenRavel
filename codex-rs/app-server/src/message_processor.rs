@@ -21,6 +21,7 @@ use crate::request_processors::AppsRequestProcessor;
 use crate::request_processors::CatalogRequestProcessor;
 use crate::request_processors::CommandExecRequestProcessor;
 use crate::request_processors::ConfigRequestProcessor;
+use crate::request_processors::DashboardRequestProcessor;
 use crate::request_processors::EnvironmentRequestProcessor;
 use crate::request_processors::ExternalAgentConfigRequestProcessor;
 use crate::request_processors::FeedbackRequestProcessor;
@@ -169,6 +170,7 @@ pub(crate) struct MessageProcessor {
     catalog_processor: CatalogRequestProcessor,
     command_exec_processor: CommandExecRequestProcessor,
     process_exec_processor: ProcessExecRequestProcessor,
+    dashboard_processor: DashboardRequestProcessor,
     config_processor: ConfigRequestProcessor,
     environment_processor: EnvironmentRequestProcessor,
     external_agent_config_processor: ExternalAgentConfigRequestProcessor,
@@ -440,6 +442,8 @@ impl MessageProcessor {
             state_db,
             Arc::clone(&skills_watcher),
         );
+        let dashboard_processor =
+            DashboardRequestProcessor::new(account_processor.clone(), thread_processor.clone());
         let turn_processor = TurnRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),
@@ -501,6 +505,7 @@ impl MessageProcessor {
             catalog_processor,
             command_exec_processor,
             process_exec_processor,
+            dashboard_processor,
             config_processor,
             environment_processor,
             external_agent_config_processor,
@@ -1118,6 +1123,11 @@ impl MessageProcessor {
             ClientRequest::ThreadList { params, .. } => {
                 self.thread_processor.thread_list(params).await
             }
+            ClientRequest::DashboardRead { params, .. } => self
+                .dashboard_processor
+                .read(params)
+                .await
+                .map(|response| Some(response.into())),
             ClientRequest::ThreadSearch { params, .. } => {
                 self.thread_processor.thread_search(params).await
             }

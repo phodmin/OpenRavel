@@ -13,6 +13,10 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+#[cfg(test)]
+#[path = "ravel_cmd_tests.rs"]
+mod tests;
+
 #[derive(Debug, Parser)]
 pub struct RavelCommand {
     #[command(subcommand)]
@@ -63,10 +67,19 @@ struct RunState<'a> {
     layout: &'a str,
     cwd: &'a Path,
     run_dir: &'a Path,
+    auth: AuthState,
     started_at_epoch_seconds: u64,
     attach_command: String,
     spawn_worker_command: String,
     workers: Vec<WorkerState>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct AuthState {
+    configured: bool,
+    status: String,
+    sources: Vec<String>,
+    auth_file_present: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -118,22 +131,35 @@ async fn start(args: RavelStartArgs, arg0_paths: Arg0DispatchPaths) -> anyhow::R
     let agents_dir = cwd.join(".codex").join("agents");
     fs::create_dir_all(&run_dir).await?;
     fs::create_dir_all(&agents_dir).await?;
+    set_owner_only_dir(&run_dir).await?;
+    set_owner_only_dir(&agents_dir).await?;
 
     let codex_exe = arg0_paths
         .codex_self_exe
         .or_else(|| std::env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("codex"));
-    let roles = normalized_roles(args.workers);
+    let roles = normalized_roles(args.workers)?;
+    let auth = detect_auth_state().await;
+    let mission_prompt = args.prompt.as_deref();
     let workers = write_agent_configs_and_state(&cwd, &run_dir, &agents_dir, &roles).await?;
     write_project_config(&cwd, &roles).await?;
-    write_dashboard_script(&run_dir, &session).await?;
-    write_spawn_worker_script(&cwd, &run_dir, &agents_dir, &session, &codex_exe).await?;
+    write_dashboard_script(&run_dir, &session, &auth).await?;
+    write_spawn_worker_script(
+        &cwd,
+        &run_dir,
+        &agents_dir,
+        &session,
+        &codex_exe,
+        mission_prompt,
+    )
+    .await?;
     write_run_files(
         &cwd,
         &run_dir,
         &run_id,
         &session,
         &args.layout,
+        auth,
         workers.clone(),
     )
     .await?;
@@ -148,7 +174,7 @@ async fn start(args: RavelStartArgs, arg0_paths: Arg0DispatchPaths) -> anyhow::R
             &run_id,
             &session,
             "conductor",
-            &conductor_prompt(&roles, args.prompt.as_deref()),
+            &conductor_prompt(&roles, mission_prompt),
         ),
     )
     .await?;
@@ -165,7 +191,7 @@ async fn start(args: RavelStartArgs, arg0_paths: Arg0DispatchPaths) -> anyhow::R
                 &run_id,
                 &session,
                 role,
-                &worker_prompt(role),
+                &worker_prompt(role, mission_prompt),
             ),
         )
         .await?;
@@ -188,7 +214,7 @@ async fn start(args: RavelStartArgs, arg0_paths: Arg0DispatchPaths) -> anyhow::R
         &format!("OpenRavel session `{session}` started"),
     )
     .await?;
-    println!("OpenRavel started.");
+    println!("OpenRavel ready.");
     println!("Run: {}", run_dir.display());
     println!("Attach: tmux attach -t {session}");
     println!(
@@ -209,19 +235,35 @@ async fn start(args: RavelStartArgs, arg0_paths: Arg0DispatchPaths) -> anyhow::R
     Ok(())
 }
 
-fn normalized_roles(workers: Vec<String>) -> Vec<String> {
+fn normalized_roles(workers: Vec<String>) -> anyhow::Result<Vec<String>> {
     let mut seen = BTreeSet::new();
     let mut roles = Vec::new();
     for worker in workers {
-        let role = worker.trim().to_ascii_lowercase().replace('_', "-");
-        if !role.is_empty() && seen.insert(role.clone()) {
+        let Some(role) = normalize_role(&worker)? else {
+            continue;
+        };
+        if seen.insert(role.clone()) {
             roles.push(role);
         }
     }
     if roles.is_empty() {
         roles.push("worker".to_string());
     }
-    roles
+    Ok(roles)
+}
+
+fn normalize_role(worker: &str) -> anyhow::Result<Option<String>> {
+    let role = worker.trim().to_ascii_lowercase().replace('_', "-");
+    if role.is_empty() {
+        return Ok(None);
+    }
+    if role
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Ok(Some(role));
+    }
+    anyhow::bail!("role can only contain lowercase letters, numbers, or dash: {role}");
 }
 
 async fn write_agent_configs_and_state(
@@ -291,6 +333,7 @@ async fn write_run_files(
     run_id: &str,
     session: &str,
     layout: &str,
+    auth: AuthState,
     workers: Vec<WorkerState>,
 ) -> anyhow::Result<()> {
     let state = RunState {
@@ -299,6 +342,7 @@ async fn write_run_files(
         layout,
         cwd,
         run_dir,
+        auth,
         started_at_epoch_seconds: now_epoch_seconds(),
         attach_command: format!("tmux attach -t {session}"),
         spawn_worker_command: format!("{} <role>", run_dir.join("spawn-worker.sh").display()),
@@ -319,20 +363,32 @@ async fn write_run_files(
     Ok(())
 }
 
-async fn write_dashboard_script(run_dir: &Path, session: &str) -> anyhow::Result<()> {
+async fn write_dashboard_script(
+    run_dir: &Path,
+    session: &str,
+    auth: &AuthState,
+) -> anyhow::Result<()> {
+    let auth_sources = if auth.sources.is_empty() {
+        "none".to_string()
+    } else {
+        auth.sources.join(", ")
+    };
     let script = format!(
         r#"#!/usr/bin/env bash
 set -u
 RUN_DIR={}
 SESSION={}
+AUTH_STATUS={}
+AUTH_SOURCES={}
 while true; do
   clear
   printf '\033[1;36m'
   printf '╔════════════════════════════════════════════════════════════════════╗\n'
-  printf '║                         OpenRavel Team                            ║\n'
+  printf '║               OpenRavel Team - talk in conductor only             ║\n'
   printf '╚════════════════════════════════════════════════════════════════════╝\n'
   printf '\033[0m'
   printf 'session: %s\nrun:     %s\n\n' "$SESSION" "$RUN_DIR"
+  printf 'auth:    %s (%s)\n\n' "$AUTH_STATUS" "$AUTH_SOURCES"
   printf '\033[1m%-18s %-12s %-18s %s\033[0m\n' ROLE STATUS WINDOW CONFIG
   tail -n +2 "$RUN_DIR/workers.tsv" 2>/dev/null | while IFS=$'\t' read -r role status window config; do
     printf '  \033[32m%-16s\033[0m %-12s %-18s %s\n' "$role" "$status" "$window" "$config"
@@ -348,6 +404,8 @@ done
 "#,
         shell_escape(&run_dir.display().to_string()),
         shell_escape(session),
+        shell_escape(&auth.status),
+        shell_escape(&auth_sources),
     );
     write_executable(run_dir.join("dashboard.sh"), script).await
 }
@@ -358,7 +416,9 @@ async fn write_spawn_worker_script(
     agents_dir: &Path,
     session: &str,
     codex_exe: &Path,
+    mission_prompt: Option<&str>,
 ) -> anyhow::Result<()> {
+    let dynamic_worker_prompt_suffix = worker_prompt_suffix(mission_prompt);
     let script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -373,6 +433,15 @@ RUN_DIR={}
 AGENTS_DIR={}
 SESSION={}
 CODEX={}
+q() {{
+  printf '%q' "$1"
+}}
+case "$ROLE" in
+  ""|*[!a-z0-9-]*)
+    echo "role can only contain lowercase letters, numbers, or dash" >&2
+    exit 1
+    ;;
+esac
 mkdir -p "$AGENTS_DIR"
 if [ ! -f "$AGENTS_DIR/$ROLE.toml" ]; then
   cat > "$AGENTS_DIR/$ROLE.toml" <<EOF
@@ -386,13 +455,17 @@ if ! awk -F '\t' -v role="$ROLE" 'NR > 1 && $1 == role {{ found=1 }} END {{ exit
 fi
 printf '%s [%s] spawned dynamic worker %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "system" "$ROLE" >> "$RUN_DIR/events.log"
 printf '{{"ts":%s,"role":"system","event":"spawned dynamic worker %s"}}\n' "$(date +%s)" "$ROLE" >> "$RUN_DIR/events.jsonl"
-tmux new-window -t "$SESSION" -n "$ROLE" -c "$CWD" "CODEX_RAVEL_ROLE=$ROLE CODEX_RAVEL_RUN_DIR=$RUN_DIR CODEX_RAVEL_SESSION=$SESSION $CODEX $(printf %q "You are the OpenRavel $ROLE worker. Wait for conductor direction, then execute your slice. Use concise status updates and write important status to $RUN_DIR/events.log.")"
+WORKER_PROMPT_SUFFIX={}
+WORKER_PROMPT="You are the OpenRavel $ROLE worker.$WORKER_PROMPT_SUFFIX"
+WORKER_COMMAND="CODEX_RAVEL_ROLE=$(q "$ROLE") CODEX_RAVEL_RUN_DIR=$(q "$RUN_DIR") CODEX_RAVEL_SESSION=$(q "$SESSION") $(q "$CODEX") $(printf %q "$WORKER_PROMPT")"
+tmux new-window -t "$SESSION" -n "$ROLE" -c "$CWD" "$WORKER_COMMAND"
 "#,
         shell_escape(&cwd.display().to_string()),
         shell_escape(&run_dir.display().to_string()),
         shell_escape(&agents_dir.display().to_string()),
         shell_escape(session),
         shell_escape(&codex_exe.display().to_string()),
+        shell_escape(&dynamic_worker_prompt_suffix),
     );
     write_executable(run_dir.join("spawn-worker.sh"), script).await
 }
@@ -405,9 +478,24 @@ async fn write_executable(path: PathBuf, contents: String) -> anyhow::Result<()>
     {
         use std::os::unix::fs::PermissionsExt;
         let mut permissions = file.metadata().await?.permissions();
-        permissions.set_mode(0o755);
+        permissions.set_mode(0o700);
         fs::set_permissions(path, permissions).await?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn set_owner_only_dir(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(path).await?.permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(path, permissions).await?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn set_owner_only_dir(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -435,9 +523,19 @@ fn conductor_prompt(roles: &[String], prompt: Option<&str>) -> String {
     )
 }
 
-fn worker_prompt(role: &str) -> String {
+fn worker_prompt(role: &str, mission_prompt: Option<&str>) -> String {
     format!(
-        "You are the OpenRavel {role} worker. Wait for the conductor or user to give you a focused task. Stay in your lane, execute quickly, and keep concise status in the pane. Important status can be appended to $CODEX_RAVEL_RUN_DIR/events.log."
+        "You are the OpenRavel {role} worker.{}",
+        worker_prompt_suffix(mission_prompt)
+    )
+}
+
+fn worker_prompt_suffix(mission_prompt: Option<&str>) -> String {
+    let mission = mission_prompt
+        .map(|prompt| format!(" Original mission: {prompt}"))
+        .unwrap_or_default();
+    format!(
+        "{mission} Start immediately on the slice implied by your role when the mission is actionable; otherwise wait for the conductor or user to give you a focused task. Stay in your lane, execute quickly, and keep concise status in the pane. Important status can be appended to $CODEX_RAVEL_RUN_DIR/events.log."
     )
 }
 
@@ -539,6 +637,76 @@ fn now_epoch_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+async fn detect_auth_state() -> AuthState {
+    let mut sources = Vec::new();
+    if env_var_present("CODEX_API_KEY") {
+        sources.push("CODEX_API_KEY".to_string());
+    }
+    if env_var_present("OPENAI_API_KEY") {
+        sources.push("OPENAI_API_KEY".to_string());
+    }
+
+    let auth_file = codex_home().map(|codex_home| codex_home.join("auth.json"));
+    let mut auth_file_present = false;
+    if let Some(auth_file) = auth_file
+        && let Ok(contents) = fs::read_to_string(&auth_file).await
+    {
+        auth_file_present = true;
+        add_auth_file_sources(&contents, &mut sources);
+    }
+
+    let configured = !sources.is_empty();
+    let status = if configured {
+        "configured".to_string()
+    } else if auth_file_present {
+        "auth file present, no usable auth marker found".to_string()
+    } else {
+        "not configured".to_string()
+    };
+
+    AuthState {
+        configured,
+        status,
+        sources,
+        auth_file_present,
+    }
+}
+
+fn add_auth_file_sources(contents: &str, sources: &mut Vec<String>) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(contents) else {
+        return;
+    };
+    if non_empty_json_string(&value, "OPENAI_API_KEY") {
+        sources.push("auth.json:OPENAI_API_KEY".to_string());
+    }
+    if value.get("tokens").is_some_and(|tokens| !tokens.is_null()) {
+        sources.push("auth.json:tokens".to_string());
+    }
+    if non_empty_json_string(&value, "agent_identity") {
+        sources.push("auth.json:agent_identity".to_string());
+    }
+    if non_empty_json_string(&value, "personal_access_token") {
+        sources.push("auth.json:personal_access_token".to_string());
+    }
+}
+
+fn non_empty_json_string(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn env_var_present(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.as_os_str().is_empty())
+}
+
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
 }
 
 fn path_display_relative(cwd: &Path, path: &Path) -> String {

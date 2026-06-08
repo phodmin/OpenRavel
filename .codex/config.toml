@@ -1,0 +1,24 @@
+[ravel]
+mode = "conductor-first"
+layout = "tmux"
+workspace_mode = "worktree"
+
+[agents.backend]
+description = "OpenRavel backend worker"
+config_file = "./agents/backend.toml"
+
+[agents.frontend]
+description = "OpenRavel frontend worker"
+config_file = "./agents/frontend.toml"
+
+[agents.tester]
+description = "OpenRavel tester worker"
+config_file = "./agents/tester.toml"
+
+[agents.reviewer]
+description = "OpenRavel reviewer worker"
+config_file = "./agents/reviewer.toml"
+
+[agents.security]
+description = "OpenRavel auth and security worker"
+config_file = "./agents/security.toml"

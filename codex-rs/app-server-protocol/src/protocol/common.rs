@@ -584,6 +584,11 @@ client_request_definitions! {
         serialization: None,
         response: v2::ThreadListResponse,
     },
+    DashboardRead => "dashboard/read" {
+        params: v2::DashboardReadParams,
+        serialization: global("account-auth"),
+        response: v2::DashboardReadResponse,
+    },
     #[experimental("thread/search")]
     ThreadSearch => "thread/search" {
         params: v2::ThreadSearchParams,
@@ -1873,6 +1878,18 @@ mod tests {
         };
         assert_eq!(
             account_read.serialization_scope(),
+            Some(ClientRequestSerializationScope::Global("account-auth"))
+        );
+
+        let dashboard_read = ClientRequest::DashboardRead {
+            request_id: request_id(),
+            params: v2::DashboardReadParams {
+                refresh_token: true,
+                thread_limit: Some(5),
+            },
+        };
+        assert_eq!(
+            dashboard_read.serialization_scope(),
             Some(ClientRequestSerializationScope::Global("account-auth"))
         );
 
